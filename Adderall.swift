@@ -1,6 +1,8 @@
 import AppKit
 import IOKit
 import IOKit.ps
+import SwiftUI
+import UserNotifications
 
 // MARK: - Decision logic (pure; covered by --self-test)
 
@@ -240,9 +242,279 @@ func runSelfTest() -> Never {
     exit(0)
 }
 
+// MARK: - Model
+
+@MainActor final class Model: ObservableObject {
+    static let shared = Model()
+
+    @Published private(set) var session: Session = .idle
+    @Published private(set) var readings: Readings
+    @Published private(set) var sudoBroken = false
+
+    private var hotTicks = 0
+    private var activity: NSObjectProtocol?
+    private let defaults = UserDefaults.standard
+
+    private init() {
+        defaults.register(defaults: [
+            "overheatOn": true, "overheatC": 40.0, "hotMinutes": 3,
+            "lowBatteryOn": true, "lowBatteryPercent": 10,
+        ])
+        readings = readSystem()
+        transition(to: sessionOnLaunch(saved: savedSession, flagOn: readings.flagOn, now: Date()))
+        let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.tick() }
+        }
+        timer.tolerance = 5
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// nil = indefinite.
+    func start(hours: Int?) {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
+        readings = readSystem()
+        hotTicks = 0
+        transition(to: hours.map { .until(Date().addingTimeInterval(Double($0) * 3600)) } ?? .indefinite)
+    }
+
+    func stop() {
+        readings = readSystem()
+        hotTicks = 0
+        transition(to: .idle)
+    }
+
+    /// Runs every 60 s, and when the popover opens (lid open then, so the hot count just resets).
+    func tick() {
+        readings = readSystem()
+        let next = sessionOnTick(session, flagOn: readings.flagOn, now: Date())
+        if next != session { transition(to: next) }
+        guard session != .idle else { hotTicks = 0; return }
+        if let trip = watchdog(readings, settings, hotTicks: &hotTicks) {
+            // Notify first: with the lid shut the Mac sleeps the moment the flag clears.
+            notify(trip)
+            stop()
+        }
+    }
+
+    private func transition(to wanted: Session) {
+        let wantOn = wanted != .idle
+        if readings.flagOn != wantOn {
+            sudoBroken = !setFlag(wantOn)
+            readings = readSystem()
+        }
+        // The real flag wins: if it could not be changed, the session follows it, so a flag
+        // stuck on stays watched and a flag stuck off is not shown as a running session.
+        session = sessionOnTick(wanted, flagOn: readings.flagOn, now: Date())
+        save(session)
+        // Keep App Nap from stalling the tick while a session is running.
+        if session != .idle, activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep, reason: "Sleep watchdog")
+        } else if session == .idle, let token = activity {
+            ProcessInfo.processInfo.endActivity(token)
+            activity = nil
+        }
+    }
+
+    private var settings: Settings {
+        Settings(overheatOn: defaults.bool(forKey: "overheatOn"),
+                 overheatC: defaults.double(forKey: "overheatC"),
+                 hotMinutes: defaults.integer(forKey: "hotMinutes"),
+                 lowBatteryOn: defaults.bool(forKey: "lowBatteryOn"),
+                 lowBatteryPercent: defaults.integer(forKey: "lowBatteryPercent")).clamped
+    }
+
+    private var savedSession: Session {
+        guard defaults.bool(forKey: "sessionActive") else { return .idle }
+        let end = defaults.double(forKey: "sessionEnd")  // 0 = indefinite
+        return end == 0 ? .indefinite : .until(Date(timeIntervalSince1970: end))
+    }
+
+    private func save(_ session: Session) {
+        defaults.set(session != .idle, forKey: "sessionActive")
+        if case .until(let end) = session {
+            defaults.set(end.timeIntervalSince1970, forKey: "sessionEnd")
+        } else {
+            defaults.set(0.0, forKey: "sessionEnd")
+        }
+    }
+
+    private func notify(_ trip: Trip) {
+        let content = UNMutableNotificationContent()
+        content.title = "Sleep re-enabled"
+        content.body = trip.message
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+    }
+}
+
+// MARK: - UI
+
+func menuIcon(active: Bool) -> NSImage {
+    guard active else {
+        let image = NSImage(systemSymbolName: "pill", accessibilityDescription: "Adderall: sleep allowed")
+            ?? NSImage()
+        image.isTemplate = true
+        return image
+    }
+    // Styled after the system's screen-sharing indicator: white glyph on a colored tile.
+    let image = NSImage(size: NSSize(width: 26, height: 18), flipped: false) { rect in
+        NSColor.systemBlue.setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).fill()
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            .applying(.init(paletteColors: [.white]))
+        if let glyph = NSImage(systemSymbolName: "pill.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) {
+            glyph.draw(in: NSRect(x: (rect.width - glyph.size.width) / 2,
+                                  y: (rect.height - glyph.size.height) / 2,
+                                  width: glyph.size.width, height: glyph.size.height))
+        }
+        return true
+    }
+    image.isTemplate = false
+    image.accessibilityDescription = "Adderall: sleep disabled"
+    return image
+}
+
+struct Popover: View {
+    @ObservedObject var model: Model
+    @State private var stop = 4.0  // 1...24 hours; 25 = indefinite
+    @AppStorage("overheatOn") private var overheatOn = true
+    @AppStorage("overheatC") private var overheatC = 40.0
+    @AppStorage("hotMinutes") private var hotMinutes = 3
+    @AppStorage("lowBatteryOn") private var lowBatteryOn = true
+    @AppStorage("lowBatteryPercent") private var lowBatteryPercent = 10
+
+    private var hours: Int? { stop.rounded() >= 25 ? nil : Int(stop.rounded()) }
+    private var isXR: Bool { stop.rounded() > 8 }
+    private var active: Bool { model.readings.flagOn }
+
+    private var lengthLabel: String {
+        guard let hours else { return "Indefinite" }
+        return hours == 1 ? "1 hour" : "\(hours) hours"
+    }
+
+    private var status: String {
+        switch model.session {
+        case .idle: return "Sleep allowed"
+        case .indefinite: return "Indefinite"
+        case .until(let end):
+            let minutes = max(0, Int((end.timeIntervalSinceNow / 60).rounded(.up)))
+            return minutes >= 60 ? "\(minutes / 60)h \(minutes % 60)m left" : "\(minutes)m left"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Adderall").font(.headline)
+                Spacer()
+                Text(status).foregroundStyle(.secondary).monospacedDigit()
+            }
+            if model.sudoBroken {
+                Text("Adderall can't change the sleep setting. Run install.sh again.")
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack {
+                    Text(lengthLabel)
+                    Spacer()
+                    Text(isXR ? "XR" : "Standard").foregroundStyle(isXR ? .red : .secondary)
+                }
+                // Continuous, snapped on release: a stepped macOS slider draws tick marks
+                // and no filled track, so it could not turn red.
+                Slider(value: $stop, in: 1...25) {
+                    Text("Duration")
+                } onEditingChanged: { editing in
+                    guard !editing else { return }
+                    stop = stop.rounded()
+                    if active { model.start(hours: hours) }
+                }
+                .labelsHidden()
+                .tint(isXR ? .red : .blue)
+                .accessibilityValue(lengthLabel)
+                // Zone bar: Standard is 1–8 h, the first 7 of the slider's 24 steps.
+                GeometryReader { geo in
+                    HStack(spacing: 2) {
+                        Capsule().fill(.blue).frame(width: geo.size.width * 7 / 24)
+                        Capsule().fill(.red)
+                    }
+                }
+                .frame(height: 3)
+                .accessibilityHidden(true)
+                HStack {
+                    Text("1h")
+                    Spacer()
+                    Text("24h  ∞")
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                Button {
+                    if active { model.stop() } else { model.start(hours: hours) }
+                } label: {
+                    Text(active ? "Allow sleep" : "Stay awake").frame(maxWidth: .infinity)
+                }
+                .controlSize(.large)
+            }
+            DisclosureGroup("Safety") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Overheat cutoff", isOn: $overheatOn)
+                    Stepper("At \(Int(overheatC)) °C", value: $overheatC, in: 20...60, step: 1)
+                        .disabled(!overheatOn)
+                    Stepper("Hot for \(hotMinutes) min", value: $hotMinutes, in: 1...30)
+                        .disabled(!overheatOn)
+                    Text("Applies with the lid shut and no external display.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("Low battery cutoff", isOn: $lowBatteryOn)
+                    Stepper("At \(lowBatteryPercent)%", value: $lowBatteryPercent, in: 1...50)
+                        .disabled(!lowBatteryOn)
+                }
+                .padding(.top, 6)
+            }
+            Divider()
+            Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.plain)
+        }
+        .padding(14)
+        .frame(width: 300)
+        .onAppear { model.tick() }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
+        _ = Model.shared  // start the watchdog at launch, not at the first popover open
+    }
+
+    /// Quit and logout both end the session; a crash does not, so launchd's restart resumes it.
+    func applicationWillTerminate(_ notification: Notification) {
+        Model.shared.stop()
+    }
+
+    /// Without this, notifications are dropped while the popover has focus.
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification) async
+        -> UNNotificationPresentationOptions {
+        [.banner, .list]
+    }
+}
+
+struct AdderallApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @ObservedObject private var model = Model.shared
+
+    var body: some Scene {
+        MenuBarExtra {
+            Popover(model: model)
+        } label: {
+            Image(nsImage: menuIcon(active: model.readings.flagOn))
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
 @main enum Main {
     static func main() {
         if CommandLine.arguments.contains("--self-test") { runSelfTest() }
         if CommandLine.arguments.contains("--status") { print(statusLine(readSystem())); exit(0) }
+        AdderallApp.main()
     }
 }
