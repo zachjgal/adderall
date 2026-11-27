@@ -1,4 +1,6 @@
-import Foundation
+import AppKit
+import IOKit
+import IOKit.ps
 
 // MARK: - Decision logic (pure; covered by --self-test)
 
@@ -74,6 +76,73 @@ func sessionOnTick(_ session: Session, flagOn: Bool, now: Date) -> Session {
     case .indefinite: return session
     case .idle: return .indefinite
     }
+}
+
+// MARK: - System
+
+private func registryValue(_ serviceClass: String, _ key: String) -> Any? {
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(serviceClass))
+    guard service != 0 else { return nil }
+    defer { IOObjectRelease(service) }
+    return IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
+        .takeRetainedValue()
+}
+
+private func readBattery() -> (onBattery: Bool, percent: Int?) {
+    let info = IOPSCopyPowerSourcesInfo().takeRetainedValue()
+    for source in IOPSCopyPowerSourcesList(info).takeRetainedValue() as [CFTypeRef] {
+        guard let d = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
+              d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+              let current = d[kIOPSCurrentCapacityKey] as? Int,
+              let max = d[kIOPSMaxCapacityKey] as? Int, max > 0
+        else { continue }
+        return (d[kIOPSPowerSourceStateKey] as? String == kIOPSBatteryPowerValue, current * 100 / max)
+    }
+    return (false, nil)
+}
+
+private func hasExternalDisplay() -> Bool {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    var count: UInt32 = 0
+    guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else { return false }
+    return ids.prefix(Int(count)).contains { CGDisplayIsBuiltin($0) == 0 }
+}
+
+func readSystem() -> Readings {
+    let battery = readBattery()
+    return Readings(
+        flagOn: registryValue("IOPMrootDomain", "SleepDisabled") as? Bool ?? false,
+        lidShut: registryValue("IOPMrootDomain", "AppleClamshellState") as? Bool ?? false,
+        externalDisplay: hasExternalDisplay(),
+        onBattery: battery.onBattery,
+        batteryPercent: battery.percent,
+        // Reported in hundredths of a degree Celsius.
+        batteryTempC: (registryValue("AppleSmartBattery", "Temperature") as? Double).map { $0 / 100 },
+        thermalSerious: ProcessInfo.processInfo.thermalState.rawValue
+            >= ProcessInfo.ThermalState.serious.rawValue)
+}
+
+/// Needs the sudoers rule from install.sh; `-n` makes it fail instead of prompting without one.
+@discardableResult func setFlag(_ on: Bool) -> Bool {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+    p.arguments = ["-n", "/usr/bin/pmset", "-a", "disablesleep", on ? "1" : "0"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return false }
+    p.waitUntilExit()
+    return p.terminationStatus == 0
+}
+
+func statusLine(_ r: Readings, now: Date = Date()) -> String {
+    [ISO8601DateFormatter().string(from: now),
+     "flag=\(r.flagOn ? "on" : "off")",
+     "lid=\(r.lidShut ? "shut" : "open")",
+     "ext=\(r.externalDisplay ? "yes" : "no")",
+     "power=\(r.onBattery ? "battery" : "ac")",
+     "pct=\(r.batteryPercent.map(String.init) ?? "-")",
+     "temp=\(r.batteryTempC.map { String(format: "%.1f", $0) } ?? "-")",
+     "thermal=\(r.thermalSerious ? "serious" : "ok")"].joined(separator: " ")
 }
 
 // MARK: - Self-test (`Adderall --self-test`)
@@ -174,5 +243,6 @@ func runSelfTest() -> Never {
 @main enum Main {
     static func main() {
         if CommandLine.arguments.contains("--self-test") { runSelfTest() }
+        if CommandLine.arguments.contains("--status") { print(statusLine(readSystem())); exit(0) }
     }
 }
