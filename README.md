@@ -41,6 +41,7 @@ sleep is disabled.
 - Up to 8 hours is **Standard**. Longer, or indefinite, is **XR**.
 - Sleep comes back when the timer ends, when you press **Allow sleep**, or when
   you quit.
+- After quitting, open Adderall from `~/Applications` to bring it back.
 - If the app crashes it restarts and carries on with the same session.
 - If sleep was already disabled when Adderall starts, it treats that as an
   indefinite session so the safety cutoffs apply.

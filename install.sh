@@ -47,6 +47,8 @@ cat > "$plist" <<EOF
 <dict>
     <key>Label</key><string>$label</string>
     <key>ProgramArguments</key><array><string>$app/Contents/MacOS/Adderall</string></array>
+    <!-- Tells the app it is the launchd job; opened any other way, it hands off to this job. -->
+    <key>EnvironmentVariables</key><dict><key>ADDERALL_AGENT</key><string>1</string></dict>
     <key>RunAtLoad</key><true/>
     <!-- Restart after a crash, but not after Quit. -->
     <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
@@ -54,13 +56,12 @@ cat > "$plist" <<EOF
 </plist>
 EOF
 
-if launchctl bootout "$domain/$label" 2>/dev/null; then
-    # bootstrap fails if the old instance is still shutting down.
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        launchctl print "$domain/$label" > /dev/null 2>&1 || break
-        sleep 0.5
-    done
-fi
+launchctl bootout "$domain/$label" 2>/dev/null || true
+# bootstrap fails if the old instance is still shutting down.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    launchctl print "$domain/$label" > /dev/null 2>&1 || break
+    sleep 0.5
+done
 launchctl bootstrap "$domain" "$plist"
 
 echo "Adderall is in your menu bar."

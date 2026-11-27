@@ -80,6 +80,27 @@ func sessionOnTick(_ session: Session, flagOn: Bool, now: Date) -> Session {
     }
 }
 
+func notificationText(_ trip: Trip, sleepRestored: Bool) -> (title: String, body: String) {
+    sleepRestored
+        ? ("Sleep re-enabled", trip.message)
+        : ("Couldn't re-enable sleep", trip.message + " Run install.sh again.")
+}
+
+/// Clearing the flag re-arms sleep but may not act on a lid that is already shut,
+/// so a session that ends in a bag asks for sleep explicitly.
+func shouldSleepNow(_ r: Readings) -> Bool {
+    !r.flagOn && r.lidShut && !r.externalDisplay
+}
+
+/// pmset's change may reach the registry a moment after pmset exits; wait for it to show.
+func awaitFlag(_ want: Bool, attempts: Int = 10, read: () -> Bool) -> Bool {
+    for attempt in 1...attempts {
+        if read() == want { return true }
+        if attempt < attempts { usleep(100_000) }
+    }
+    return false
+}
+
 // MARK: - System
 
 private func registryValue(_ serviceClass: String, _ key: String) -> Any? {
@@ -134,6 +155,16 @@ func readSystem() -> Readings {
     do { try p.run() } catch { return false }
     p.waitUntilExit()
     return p.terminationStatus == 0
+}
+
+/// Needs no root.
+func sleepNow() {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+    p.arguments = ["sleepnow"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try? p.run()
 }
 
 func statusLine(_ r: Readings, now: Date = Date()) -> String {
@@ -219,6 +250,29 @@ func runSelfTest() -> Never {
             && Trip.overheat(tempC: nil).message == "The Mac was overheating with the lid shut."
             && Trip.lowBattery(percent: 9).message == "Battery was down to 9%.")
 
+    let restored = notificationText(.lowBattery(percent: 9), sleepRestored: true)
+    check("notificationSaysRestored",
+          restored.title == "Sleep re-enabled" && restored.body == "Battery was down to 9%.")
+    let stuck = notificationText(.lowBattery(percent: 9), sleepRestored: false)
+    check("notificationAdmitsFailure",
+          stuck.title == "Couldn't re-enable sleep"
+            && stuck.body == "Battery was down to 9%. Run install.sh again.")
+
+    // After the flag is cleared
+    let cleared = with(hot) { $0.flagOn = false }
+    check("lidShutSleepsNow", shouldSleepNow(cleared))
+    check("lidOpenDoesNotSleepNow", !shouldSleepNow(with(cleared) { $0.lidShut = false }))
+    check("externalDisplayDoesNotSleepNow", !shouldSleepNow(with(cleared) { $0.externalDisplay = true }))
+    check("flagStillOnDoesNotSleepNow", !shouldSleepNow(hot))
+
+    // Waiting for pmset's change to reach the registry
+    var reads = 0
+    let late = awaitFlag(true, attempts: 5) { reads += 1; return reads >= 3 }
+    check("awaitFlagSeesLateChange", late && reads == 3)
+    reads = 0
+    let never = awaitFlag(true, attempts: 3) { reads += 1; return false }
+    check("awaitFlagGivesUp", !never && reads == 3)
+
     // Session on launch
     check("launchResumesFutureSession",
           sessionOnLaunch(saved: .until(later), flagOn: false, now: now) == .until(later))
@@ -271,7 +325,6 @@ func runSelfTest() -> Never {
 
     /// nil = indefinite.
     func start(hours: Int?) {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
         readings = readSystem()
         hotTicks = 0
         transition(to: hours.map { .until(Date().addingTimeInterval(Double($0) * 3600)) } ?? .indefinite)
@@ -290,17 +343,21 @@ func runSelfTest() -> Never {
         if next != session { transition(to: next) }
         guard session != .idle else { hotTicks = 0; return }
         if let trip = watchdog(readings, settings, hotTicks: &hotTicks) {
-            // Notify first: with the lid shut the Mac sleeps the moment the flag clears.
-            notify(trip)
             stop()
+            // After stop(), so it reports what actually happened. If the Mac is already
+            // going to sleep, this posts on wake.
+            notify(trip, sleepRestored: !readings.flagOn)
         }
     }
 
     private func transition(to wanted: Session) {
         let wantOn = wanted != .idle
         if readings.flagOn != wantOn {
-            sudoBroken = !setFlag(wantOn)
-            readings = readSystem()
+            let changed = setFlag(wantOn)
+            sudoBroken = !changed
+            if changed { _ = awaitFlag(wantOn) { readSystem().flagOn } }
+            readings = readSystem()  // fresh lid state too: this may run long after the lid moved
+            if !wantOn, shouldSleepNow(readings) { sleepNow() }
         }
         // The real flag wins: if it could not be changed, the session follows it, so a flag
         // stuck on stays watched and a flag stuck off is not shown as a running session.
@@ -339,12 +396,14 @@ func runSelfTest() -> Never {
         }
     }
 
-    private func notify(_ trip: Trip) {
+    private func notify(_ trip: Trip, sleepRestored: Bool) {
+        let text = notificationText(trip, sleepRestored: sleepRestored)
         let content = UNMutableNotificationContent()
-        content.title = "Sleep re-enabled"
-        content.body = trip.message
+        content.title = text.title
+        content.body = text.body
+        // Fixed identifier: a trip that keeps failing replaces its notification instead of stacking.
         UNUserNotificationCenter.current().add(
-            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+            UNNotificationRequest(identifier: "trip", content: content, trigger: nil))
     }
 }
 
@@ -481,6 +540,8 @@ struct Popover: View {
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
+        // At launch, not at the first Stay awake: a flag set by hand is watched too.
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
         _ = Model.shared  // start the watchdog at launch, not at the first popover open
     }
 
@@ -511,10 +572,29 @@ struct AdderallApp: App {
     }
 }
 
+/// Opening the app by hand (say, after Quit) hands off to the LaunchAgent job, so there is
+/// only ever one instance and it is the one launchd restarts after a crash.
+/// install.sh sets ADDERALL_AGENT in the job's environment.
+func relaunchUnderLaunchdIfInstalled() {
+    let label = "com.github.adderall"
+    let plist = NSHomeDirectory() + "/Library/LaunchAgents/\(label).plist"
+    guard ProcessInfo.processInfo.environment["ADDERALL_AGENT"] == nil,
+          FileManager.default.fileExists(atPath: plist) else { return }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    p.arguments = ["kickstart", "gui/\(getuid())/\(label)"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return }
+    p.waitUntilExit()
+    if p.terminationStatus == 0 { exit(0) }  // otherwise the job isn't loaded: run directly
+}
+
 @main enum Main {
     static func main() {
         if CommandLine.arguments.contains("--self-test") { runSelfTest() }
         if CommandLine.arguments.contains("--status") { print(statusLine(readSystem())); exit(0) }
+        relaunchUnderLaunchdIfInstalled()
         AdderallApp.main()
     }
 }

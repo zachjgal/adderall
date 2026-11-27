@@ -124,9 +124,13 @@ The script is safe to re-run; re-running is the upgrade path.
 └──────────────────────────────────────┘
 ```
 
-- Slider has 25 stops: 1–24 hours, then ∞.
-- Up to 8 hours is **Standard** and the slider is blue. Past 8 hours, including
-  ∞, is **XR** and the slider is red. The label switches with it.
+- Slider has 25 stops: 1–24 hours, then ∞. It drags smoothly and snaps to the
+  hour on release (a stepped macOS slider has no colored track).
+- Up to 8 hours is **Standard**; past 8 hours, including ∞, is **XR**. A zone
+  bar under the slider is blue for Standard and red for XR, and the label
+  switches with it.
+- Opening the app by hand (after Quit) hands off to the LaunchAgent job, so
+  there is one instance and it is the one launchd restarts after a crash.
 - While a session runs, the button reads "Allow sleep" and the header shows
   the time left ("5h 42m left", or "Indefinite").
 - Moving the slider during a session restarts the session at the new length.
@@ -156,8 +160,11 @@ Runs on every tick while the flag is 1. Either rule trips it.
 
 A trip sets the flag to 0, ends the session, and posts a notification saying
 which rule fired and the reading ("Sleep re-enabled: battery at 43 °C with the
-lid shut"). With the lid shut the Mac then sleeps at once; the notification is
-waiting in Notification Center on wake.
+lid shut"). Whenever a session ends with the lid shut and no external display,
+the app also runs `pmset sleepnow` (no root needed), because clearing the flag
+may not act on a lid that is already shut. The notification is waiting in
+Notification Center on wake. If the flag could not be cleared, the notification
+says so instead of claiming sleep was re-enabled.
 
 The external-display condition is there because a shut lid on a desk with a
 monitor is someone working, not a laptop in a bag.
