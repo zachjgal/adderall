@@ -127,13 +127,16 @@ The script is safe to re-run; re-running is the upgrade path.
 - Slider has 25 stops: 1–24 hours, then ∞. It drags smoothly and snaps to the
   hour on release (a stepped macOS slider has no colored track).
 - Up to 8 hours is **Standard**; past 8 hours, including ∞, is **XR**. A zone
-  bar under the slider is blue for Standard and red for XR, and the label
-  switches with it.
+  bar under the slider is blue for Standard and orange for XR, and the label
+  switches with it. Orange, not red: it is the XR capsule's color, not a warning.
+- While a session runs the slider is hidden; the popover shows the time left
+  and **Allow sleep**. To change the length, allow sleep and start again.
+- The app logs session changes, `pmset` calls, ticks and trips to the unified
+  log under subsystem `com.github.adderall`.
 - Opening the app by hand (after Quit) hands off to the LaunchAgent job, so
   there is one instance and it is the one launchd restarts after a crash.
 - While a session runs, the button reads "Allow sleep" and the header shows
   the time left ("5h 42m left", or "Indefinite").
-- Moving the slider during a session restarts the session at the new length.
 - Quit turns sleep back on before exiting.
 
 ### Session

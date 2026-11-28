@@ -3,6 +3,10 @@ import IOKit
 import IOKit.ps
 import SwiftUI
 import UserNotifications
+import os
+
+// Read with: log show --last 1h --predicate 'subsystem == "com.github.adderall"' --style compact
+let log = Logger(subsystem: "com.github.adderall", category: "watchdog")
 
 // MARK: - Decision logic (pure; covered by --self-test)
 
@@ -342,7 +346,10 @@ func runSelfTest() -> Never {
         let next = sessionOnTick(session, flagOn: readings.flagOn, now: Date())
         if next != session { transition(to: next) }
         guard session != .idle else { hotTicks = 0; return }
-        if let trip = watchdog(readings, settings, hotTicks: &hotTicks) {
+        let trip = watchdog(readings, settings, hotTicks: &hotTicks)
+        log.notice("tick \(statusLine(self.readings), privacy: .public) hotTicks=\(self.hotTicks)")
+        if let trip {
+            log.notice("trip: \(trip.message, privacy: .public)")
             stop()
             // After stop(), so it reports what actually happened. If the Mac is already
             // going to sleep, this posts on wake.
@@ -357,11 +364,19 @@ func runSelfTest() -> Never {
             sudoBroken = !changed
             if changed { _ = awaitFlag(wantOn) { readSystem().flagOn } }
             readings = readSystem()  // fresh lid state too: this may run long after the lid moved
-            if !wantOn, shouldSleepNow(readings) { sleepNow() }
+            log.notice("""
+                pmset disablesleep \(wantOn ? 1 : 0): \(changed ? "ok" : "FAILED", privacy: .public), \
+                flag now \(self.readings.flagOn ? "on" : "off", privacy: .public)
+                """)
+            if !wantOn, shouldSleepNow(readings) {
+                log.notice("lid shut: asking for sleep now")
+                sleepNow()
+            }
         }
         // The real flag wins: if it could not be changed, the session follows it, so a flag
         // stuck on stays watched and a flag stuck off is not shown as a running session.
         session = sessionOnTick(wanted, flagOn: readings.flagOn, now: Date())
+        log.notice("session: \(String(describing: self.session), privacy: .public)")
         save(session)
         // Keep App Nap from stalling the tick while a session is running.
         if session != .idle, activity == nil {
@@ -473,29 +488,36 @@ struct Popover: View {
             if model.sudoBroken {
                 Text("Adderall can't change the sleep setting. Run install.sh again.")
                     .fixedSize(horizontal: false, vertical: true)
+            } else if active {
+                // No slider while a session runs: the header shows the time left, and the
+                // length is changed by allowing sleep and starting again.
+                Button {
+                    model.stop()
+                } label: {
+                    Text("Allow sleep").frame(maxWidth: .infinity)
+                }
+                .controlSize(.large)
             } else {
                 HStack {
                     Text(lengthLabel)
                     Spacer()
-                    Text(isXR ? "XR" : "Standard").foregroundStyle(isXR ? .red : .secondary)
+                    Text(isXR ? "XR" : "Standard").foregroundStyle(isXR ? .orange : .secondary)
                 }
                 // Continuous, snapped on release: a stepped macOS slider draws tick marks
-                // and no filled track, so it could not turn red.
+                // and no filled track, so it could not change color.
                 Slider(value: $stop, in: 1...25) {
                     Text("Duration")
                 } onEditingChanged: { editing in
-                    guard !editing else { return }
-                    stop = stop.rounded()
-                    if active { model.start(hours: hours) }
+                    if !editing { stop = stop.rounded() }
                 }
                 .labelsHidden()
-                .tint(isXR ? .red : .blue)
+                .tint(isXR ? .orange : .blue)
                 .accessibilityValue(lengthLabel)
                 // Zone bar: Standard is 1–8 h, the first 7 of the slider's 24 steps.
                 GeometryReader { geo in
                     HStack(spacing: 2) {
                         Capsule().fill(.blue).frame(width: geo.size.width * 7 / 24)
-                        Capsule().fill(.red)
+                        Capsule().fill(.orange)
                     }
                 }
                 .frame(height: 3)
@@ -507,9 +529,9 @@ struct Popover: View {
                 }
                 .font(.caption).foregroundStyle(.secondary)
                 Button {
-                    if active { model.stop() } else { model.start(hours: hours) }
+                    model.start(hours: hours)
                 } label: {
-                    Text(active ? "Allow sleep" : "Stay awake").frame(maxWidth: .infinity)
+                    Text("Stay awake").frame(maxWidth: .infinity)
                 }
                 .controlSize(.large)
             }

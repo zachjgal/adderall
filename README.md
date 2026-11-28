@@ -65,6 +65,15 @@ The 40 °C default is an estimate. To see what your Mac actually reads:
 ~/Applications/Adderall.app/Contents/MacOS/Adderall --status
 ```
 
+## Checking what it did
+
+The app logs every session change, every `pmset` call, each once-a-minute check
+while a session runs, and every cutoff:
+
+```bash
+/usr/bin/log show --last 1h --style compact --predicate 'subsystem == "com.github.adderall"'
+```
+
 ## Uninstall
 
 ```bash
