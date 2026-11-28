@@ -14,6 +14,7 @@ struct Readings {
     var flagOn: Bool
     var lidShut: Bool
     var externalDisplay: Bool
+    var builtinDisplayAwake: Bool
     var onBattery: Bool
     var batteryPercent: Int?   // nil: no battery
     var batteryTempC: Double?  // nil: no battery
@@ -96,6 +97,14 @@ func shouldSleepNow(_ r: Readings) -> Bool {
     !r.flagOn && r.lidShut && !r.externalDisplay
 }
 
+/// With sleep disabled, the built-in panel can stay lit under a shut lid: heat against the
+/// screen and battery drain in a bag. `pmset displaysleepnow` sleeps every display, so it is
+/// only used when no external display is online; mirrored or extended, an external display
+/// keeps its picture, and macOS turns the built-in panel off itself in that case.
+func shouldSleepDisplay(_ r: Readings) -> Bool {
+    r.flagOn && r.lidShut && !r.externalDisplay && r.builtinDisplayAwake
+}
+
 /// pmset's change may reach the registry a moment after pmset exits; wait for it to show.
 func awaitFlag(_ want: Bool, attempts: Int = 10, read: () -> Bool) -> Bool {
     for attempt in 1...attempts {
@@ -128,19 +137,24 @@ private func readBattery() -> (onBattery: Bool, percent: Int?) {
     return (false, nil)
 }
 
-private func hasExternalDisplay() -> Bool {
+/// Online, not active: the online list still includes displays that are mirroring another.
+private func readDisplays() -> (external: Bool, builtinAwake: Bool) {
     var ids = [CGDirectDisplayID](repeating: 0, count: 16)
     var count: UInt32 = 0
-    guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else { return false }
-    return ids.prefix(Int(count)).contains { CGDisplayIsBuiltin($0) == 0 }
+    guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else { return (false, false) }
+    let online = ids.prefix(Int(count))
+    return (online.contains { CGDisplayIsBuiltin($0) == 0 },
+            online.contains { CGDisplayIsBuiltin($0) != 0 && CGDisplayIsAsleep($0) == 0 })
 }
 
 func readSystem() -> Readings {
     let battery = readBattery()
+    let displays = readDisplays()
     return Readings(
         flagOn: registryValue("IOPMrootDomain", "SleepDisabled") as? Bool ?? false,
         lidShut: registryValue("IOPMrootDomain", "AppleClamshellState") as? Bool ?? false,
-        externalDisplay: hasExternalDisplay(),
+        externalDisplay: displays.external,
+        builtinDisplayAwake: displays.builtinAwake,
         onBattery: battery.onBattery,
         batteryPercent: battery.percent,
         // Reported in hundredths of a degree Celsius.
@@ -161,21 +175,25 @@ func readSystem() -> Readings {
     return p.terminationStatus == 0
 }
 
-/// Needs no root.
-func sleepNow() {
+/// `sleepnow` and `displaysleepnow` need no root.
+private func pmsetNow(_ verb: String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-    p.arguments = ["sleepnow"]
+    p.arguments = [verb]
     p.standardOutput = FileHandle.nullDevice
     p.standardError = FileHandle.nullDevice
     try? p.run()
 }
+
+func sleepNow() { pmsetNow("sleepnow") }
+func sleepDisplayNow() { pmsetNow("displaysleepnow") }
 
 func statusLine(_ r: Readings, now: Date = Date()) -> String {
     [ISO8601DateFormatter().string(from: now),
      "flag=\(r.flagOn ? "on" : "off")",
      "lid=\(r.lidShut ? "shut" : "open")",
      "ext=\(r.externalDisplay ? "yes" : "no")",
+     "disp=\(r.builtinDisplayAwake ? "awake" : "asleep")",
      "power=\(r.onBattery ? "battery" : "ac")",
      "pct=\(r.batteryPercent.map(String.init) ?? "-")",
      "temp=\(r.batteryTempC.map { String(format: "%.1f", $0) } ?? "-")",
@@ -207,8 +225,8 @@ func runSelfTest() -> Never {
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     let later = now.addingTimeInterval(3600)
     let earlier = now.addingTimeInterval(-1)
-    let hot = Readings(flagOn: true, lidShut: true, externalDisplay: false, onBattery: true,
-                       batteryPercent: 80, batteryTempC: 43.0, thermalSerious: false)
+    let hot = Readings(flagOn: true, lidShut: true, externalDisplay: false, builtinDisplayAwake: false,
+                       onBattery: true, batteryPercent: 80, batteryTempC: 43.0, thermalSerious: false)
     let cool = with(hot) { $0.batteryTempC = 30.0 }
     let none5: [Trip?] = [nil, nil, nil, nil, nil]
 
@@ -268,6 +286,15 @@ func runSelfTest() -> Never {
     check("lidOpenDoesNotSleepNow", !shouldSleepNow(with(cleared) { $0.lidShut = false }))
     check("externalDisplayDoesNotSleepNow", !shouldSleepNow(with(cleared) { $0.externalDisplay = true }))
     check("flagStillOnDoesNotSleepNow", !shouldSleepNow(hot))
+
+    // Built-in display under a shut lid
+    let lit = with(hot) { $0.builtinDisplayAwake = true }
+    check("lidShutSleepsDisplay", shouldSleepDisplay(lit))
+    // Mirrored or extended, an external display must keep showing its picture.
+    check("externalDisplayKeepsDisplaysOn", !shouldSleepDisplay(with(lit) { $0.externalDisplay = true }))
+    check("lidOpenKeepsDisplayOn", !shouldSleepDisplay(with(lit) { $0.lidShut = false }))
+    check("displayAlreadyAsleepLeftAlone", !shouldSleepDisplay(hot))
+    check("noSessionLeavesDisplayAlone", !shouldSleepDisplay(with(lit) { $0.flagOn = false }))
 
     // Waiting for pmset's change to reach the registry
     var reads = 0
@@ -354,6 +381,9 @@ func runSelfTest() -> Never {
             // After stop(), so it reports what actually happened. If the Mac is already
             // going to sleep, this posts on wake.
             notify(trip, sleepRestored: !readings.flagOn)
+        } else if shouldSleepDisplay(readings) {
+            log.notice("lid shut with the built-in display awake: sleeping the display")
+            sleepDisplayNow()
         }
     }
 
