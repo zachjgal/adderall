@@ -74,6 +74,28 @@ else is allowed.
 The installer builds the app from source (a few seconds), puts it in
 `~/Applications`, and starts it at login. Run it again to upgrade.
 
+## How this differs from Amphetamine
+
+Amphetamine ships on the Mac App Store, so it runs inside the App Sandbox. A
+sandboxed app can't change system power settings. It keeps the Mac awake by
+holding IOKit power assertions (`IOPMAssertion`): requests to `powerd`, made on
+behalf of a running process, to hold off sleep. Assertions are the right tool
+for idle sleep, but closing the lid forces sleep, and on Apple silicon
+Amphetamine's closed-display mode depends on Power Protect, a script you install
+separately, outside the Store, with admin rights (per its release notes).
+
+Adderall is not sandboxed and is not on the Store. It changes the system power
+setting itself: `pmset -a disablesleep` sets `SleepDisabled` on the power
+management root domain (`IOPMrootDomain`), which switches system sleep off
+outright, lid-close included, on battery or AC. That needs root, which comes
+from a two-command sudoers entry rather than a privileged helper tool, so
+nothing needs Developer ID signing or notarization.
+
+The cost is that the setting is global and persistent. An assertion is released
+when the process holding it exits; `SleepDisabled` is not. That is why most of
+this app is the part that turns it back off: the timer, the launchd job that
+restarts the app after a crash, and the overheat and low-battery cutoffs.
+
 ## Checking what it did
 
 The app logs every session change, every `pmset` call, each once-a-minute check
