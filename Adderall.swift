@@ -595,6 +595,15 @@ func relaunchUnderLaunchdIfInstalled() {
         if CommandLine.arguments.contains("--self-test") { runSelfTest() }
         if CommandLine.arguments.contains("--status") { print(statusLine(readSystem())); exit(0) }
         relaunchUnderLaunchdIfInstalled()
+        // macOS adds new menu bar items at the far left, which on a full bar is behind the
+        // notch: invisible, and impossible to drag out. Seed the position macOS saves when
+        // an item is Cmd-dragged, so the first launch lands among the visible items.
+        // shortcut: 400 is a guess that worked on a 14" MacBook Pro; revisit if reports
+        // say it lands badly on other bars.
+        let positionKey = "NSStatusItem Preferred Position Item-0"
+        if UserDefaults.standard.object(forKey: positionKey) == nil {
+            UserDefaults.standard.set(400.0, forKey: positionKey)
+        }
         AdderallApp.main()
     }
 }

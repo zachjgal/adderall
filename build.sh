@@ -4,7 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 app="${1:-build}/Adderall.app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 
 swiftc -O -parse-as-library -target "$(uname -m)-apple-macos13.0" \
     Adderall.swift -o "$app/Contents/MacOS/Adderall"
@@ -17,6 +18,7 @@ cat > "$app/Contents/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key><string>com.github.adderall</string>
     <key>CFBundleExecutable</key><string>Adderall</string>
     <key>CFBundleName</key><string>Adderall</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
