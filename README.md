@@ -105,6 +105,24 @@ while a session runs, and every cutoff:
 /usr/bin/log show --last 1h --style compact --predicate 'subsystem == "com.github.adderall"'
 ```
 
+## Tests
+
+```bash
+./build.sh
+```
+
+builds the app and runs its self-test: the cutoff and session rules, plus
+scenarios that drive the real app logic against a faked Mac (low battery,
+overheating, timer expiry, crash and resume, a failing `sudo`, external
+displays). It never touches your sleep settings.
+
+CI runs that on GitHub's macOS runners, then `test-install.sh`, which installs
+for real on the throwaway machine and checks the sudoers rule, the login job,
+the sleep flag, upgrade, crash recovery and uninstall.
+
+Not automated, because they need real hardware: a physically shut lid, an
+external display, and what temperature a bagged laptop actually reaches.
+
 ## Uninstall
 
 ```bash

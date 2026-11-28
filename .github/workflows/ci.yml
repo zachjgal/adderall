@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      # Compiles the app and runs --self-test: decision logic plus scenarios that
+      # drive the real model against a faked Mac.
+      - name: Build and self-test
+        run: ./build.sh
+
+      # The runner is a throwaway machine with passwordless sudo, so this exercises
+      # the real sudoers rule, launchd job and sleep flag.
+      - name: Install, toggle, expire, upgrade, crash, uninstall
+        run: ./test-install.sh

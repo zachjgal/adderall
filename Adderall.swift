@@ -6,7 +6,7 @@ import UserNotifications
 import os
 
 // Read with: log show --last 1h --predicate 'subsystem == "com.github.adderall"' --style compact
-let log = Logger(subsystem: "com.github.adderall", category: "watchdog")
+let logger = Logger(subsystem: "com.github.adderall", category: "watchdog")
 
 // MARK: - Decision logic (pure; covered by --self-test)
 
@@ -164,7 +164,7 @@ func readSystem() -> Readings {
 }
 
 /// Needs the sudoers rule from install.sh; `-n` makes it fail instead of prompting without one.
-@discardableResult func setFlag(_ on: Bool) -> Bool {
+func pmsetDisableSleep(_ on: Bool) -> Bool {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
     p.arguments = ["-n", "/usr/bin/pmset", "-a", "disablesleep", on ? "1" : "0"]
@@ -185,9 +185,6 @@ private func pmsetNow(_ verb: String) {
     try? p.run()
 }
 
-func sleepNow() { pmsetNow("sleepnow") }
-func sleepDisplayNow() { pmsetNow("displaysleepnow") }
-
 func statusLine(_ r: Readings, now: Date = Date()) -> String {
     [ISO8601DateFormatter().string(from: now),
      "flag=\(r.flagOn ? "on" : "off")",
@@ -202,7 +199,7 @@ func statusLine(_ r: Readings, now: Date = Date()) -> String {
 
 // MARK: - Self-test (`Adderall --self-test`)
 
-func runSelfTest() -> Never {
+@MainActor func runSelfTest() -> Never {
     var passed = 0
     func check(_ name: String, _ ok: Bool) {
         guard ok else { print("FAILED: \(name)"); exit(1) }
@@ -323,14 +320,194 @@ func runSelfTest() -> Never {
     check("runningSessionContinues",
           sessionOnTick(.until(later), flagOn: true, now: now) == .until(later))
 
+    // Scenarios: the real Model driven through a faked system, asserting what it would
+    // do to the Mac (pmset calls, sleep requests, notifications) and in what order.
+    let suite = "com.github.adderall.selftest"
+    func scenario(_ name: String, flagOn: Bool = false, _ body: (FakeSystem, UserDefaults) -> Bool) {
+        UserDefaults().removePersistentDomain(forName: suite)
+        let fake = FakeSystem(readings: with(cool) { $0.flagOn = flagOn; $0.lidShut = false }, now: now)
+        check(name, body(fake, UserDefaults(suiteName: suite)!))
+    }
+    let lowBatteryNote = "notify: Sleep re-enabled | Battery was down to 9%."
+
+    scenario("scenarioLowBatteryCutsOff") { fake, defaults in
+        let model = Model(system: fake.system, defaults: defaults)
+        model.start(hours: 4)
+        fake.readings.batteryPercent = 9
+        model.tick()
+        return fake.events == ["pmset 1", "pmset 0", lowBatteryNote] && model.session == .idle
+    }
+    scenario("scenarioOverheatCutsOffThenSleeps") { fake, defaults in
+        let model = Model(system: fake.system, defaults: defaults)
+        model.start(hours: 4)
+        fake.readings.lidShut = true
+        fake.readings.batteryTempC = 45
+        model.tick(); model.tick()
+        let quietSoFar = fake.events == ["pmset 1"]
+        model.tick()
+        return quietSoFar && model.session == .idle && fake.events == [
+            "pmset 1", "pmset 0", "sleepnow",
+            "notify: Sleep re-enabled | Battery reached 45 °C with the lid shut.",
+        ]
+    }
+    scenario("scenarioTimerExpiryIsQuiet") { fake, defaults in
+        let model = Model(system: fake.system, defaults: defaults)
+        model.start(hours: 1)
+        fake.now = now.addingTimeInterval(3601)
+        model.tick()
+        return fake.events == ["pmset 1", "pmset 0"] && model.session == .idle
+    }
+    scenario("scenarioExpiryWithLidShutSleeps") { fake, defaults in
+        let model = Model(system: fake.system, defaults: defaults)
+        model.start(hours: 1)
+        fake.readings.lidShut = true
+        fake.now = now.addingTimeInterval(3601)
+        model.tick()
+        return fake.events == ["pmset 1", "pmset 0", "sleepnow"]
+    }
+    scenario("scenarioQuitRestoresSleep") { fake, defaults in
+        let model = Model(system: fake.system, defaults: defaults)
+        model.start(hours: nil)
+        model.stop()  // what Quit and logout call
+        return fake.events == ["pmset 1", "pmset 0"] && !defaults.bool(forKey: "sessionActive")
+    }
+    scenario("scenarioCrashResumesSession") { fake, defaults in
+        Model(system: fake.system, defaults: defaults).start(hours: 4)
+        let relaunched = Model(system: fake.system, defaults: defaults)
+        return relaunched.session == .until(now.addingTimeInterval(4 * 3600)) && fake.events == ["pmset 1"]
+    }
+    scenario("scenarioResumeTurnsFlagBackOn") { fake, defaults in
+        Model(system: fake.system, defaults: defaults).start(hours: 4)
+        fake.readings.flagOn = false  // e.g. cleared while the app was not running
+        _ = Model(system: fake.system, defaults: defaults)
+        return fake.events == ["pmset 1", "pmset 1"] && fake.readings.flagOn
+    }
+    scenario("scenarioExpiredWhileNotRunning") { fake, defaults in
+        Model(system: fake.system, defaults: defaults).start(hours: 1)
+        fake.now = now.addingTimeInterval(7200)
+        let relaunched = Model(system: fake.system, defaults: defaults)
+        return fake.events == ["pmset 1", "pmset 0"] && relaunched.session == .idle
+    }
+    scenario("scenarioStrayFlagIsAdoptedAndWatched", flagOn: true) { fake, defaults in
+        let model = Model(system: fake.system, defaults: defaults)
+        let adopted = model.session == .indefinite && fake.events.isEmpty
+        fake.readings.batteryPercent = 9
+        model.tick()
+        return adopted && fake.events == ["pmset 0", lowBatteryNote]
+    }
+    scenario("scenarioFlagClearedByHandEndsSession") { fake, defaults in
+        let model = Model(system: fake.system, defaults: defaults)
+        model.start(hours: 4)
+        fake.readings.flagOn = false
+        model.tick()
+        return fake.events == ["pmset 1"] && model.session == .idle
+    }
+    scenario("scenarioStartWithoutSudoSaysSo") { fake, defaults in
+        fake.sudoWorks = false
+        let model = Model(system: fake.system, defaults: defaults)
+        model.start(hours: 4)
+        return model.session == .idle && model.sudoBroken && fake.events == ["pmset 1"]
+    }
+    scenario("scenarioFailedCutoffIsReportedHonestly", flagOn: true) { fake, defaults in
+        fake.sudoWorks = false
+        let model = Model(system: fake.system, defaults: defaults)
+        fake.readings.batteryPercent = 9
+        model.tick()
+        return model.session == .indefinite && model.sudoBroken && fake.events == [
+            "pmset 0", "notify: Couldn't re-enable sleep | Battery was down to 9%. Run install.sh again.",
+        ]
+    }
+    scenario("scenarioLidShutSleepsDisplayOnce") { fake, defaults in
+        let model = Model(system: fake.system, defaults: defaults)
+        model.start(hours: 4)
+        fake.readings.lidShut = true
+        fake.readings.builtinDisplayAwake = true
+        model.tick(); model.tick()  // the fake display goes to sleep when asked
+        return fake.events == ["pmset 1", "displaysleepnow"] && model.session != .idle
+    }
+    scenario("scenarioExternalDisplayIsLeftOn") { fake, defaults in
+        let model = Model(system: fake.system, defaults: defaults)
+        model.start(hours: 4)
+        fake.readings.lidShut = true
+        fake.readings.builtinDisplayAwake = true
+        fake.readings.externalDisplay = true
+        fake.readings.batteryTempC = 45
+        for _ in 1...5 { model.tick() }
+        return fake.events == ["pmset 1"] && model.session != .idle
+    }
+    UserDefaults().removePersistentDomain(forName: suite)
+
     print("\(passed) passed")
     exit(0)
+}
+
+/// Stands in for the Mac in scenarios: holds the readings and records every action.
+final class FakeSystem {
+    var readings: Readings
+    var now: Date
+    var sudoWorks = true
+    var events: [String] = []
+
+    init(readings: Readings, now: Date) {
+        self.readings = readings
+        self.now = now
+    }
+
+    var system: System {
+        System(
+            read: { self.readings },
+            setFlag: { on in
+                self.events.append("pmset \(on ? 1 : 0)")
+                if self.sudoWorks { self.readings.flagOn = on }
+                return self.sudoWorks
+            },
+            sleepNow: { self.events.append("sleepnow") },
+            sleepDisplayNow: {
+                self.events.append("displaysleepnow")
+                self.readings.builtinDisplayAwake = false
+            },
+            notify: { title, body in self.events.append("notify: \(title) | \(body)") },
+            log: { _ in },  // scenarios must not write fake events into the real log
+            now: { self.now })
+    }
+}
+
+// MARK: - System seam
+
+/// Everything the Model reads from or does to the Mac, so scenarios in --self-test can
+/// drive the real Model against a fake (see FakeSystem).
+struct System {
+    var read: () -> Readings
+    var setFlag: (Bool) -> Bool
+    var sleepNow: () -> Void
+    var sleepDisplayNow: () -> Void
+    var notify: (_ title: String, _ body: String) -> Void
+    var log: (String) -> Void
+    var now: () -> Date
+
+    static let live = System(
+        read: readSystem,
+        setFlag: pmsetDisableSleep,
+        sleepNow: { pmsetNow("sleepnow") },
+        sleepDisplayNow: { pmsetNow("displaysleepnow") },
+        notify: postNotification,
+        log: { message in logger.notice("\(message, privacy: .public)") },
+        now: { Date() })
+}
+
+func postNotification(title: String, body: String) {
+    let content = UNMutableNotificationContent()
+    content.title = title
+    content.body = body
+    // Fixed identifier: a trip that keeps failing replaces its notification instead of stacking.
+    UNUserNotificationCenter.current().add(
+        UNNotificationRequest(identifier: "trip", content: content, trigger: nil))
 }
 
 // MARK: - Model
 
 @MainActor final class Model: ObservableObject {
-    static let shared = Model()
+    static let shared = Model(system: .live, defaults: .standard)
 
     @Published private(set) var session: Session = .idle
     @Published private(set) var readings: Readings
@@ -338,15 +515,18 @@ func runSelfTest() -> Never {
 
     private var hotTicks = 0
     private var activity: NSObjectProtocol?
-    private let defaults = UserDefaults.standard
+    private let system: System
+    private let defaults: UserDefaults
 
-    private init() {
+    init(system: System, defaults: UserDefaults) {
+        self.system = system
+        self.defaults = defaults
         defaults.register(defaults: [
             "overheatOn": true, "overheatC": 40.0, "hotMinutes": 3,
             "lowBatteryOn": true, "lowBatteryPercent": 10,
         ])
-        readings = readSystem()
-        transition(to: sessionOnLaunch(saved: savedSession, flagOn: readings.flagOn, now: Date()))
+        readings = system.read()
+        transition(to: sessionOnLaunch(saved: savedSession, flagOn: readings.flagOn, now: system.now()))
         let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.tick() }
         }
@@ -356,57 +536,57 @@ func runSelfTest() -> Never {
 
     /// nil = indefinite.
     func start(hours: Int?) {
-        readings = readSystem()
+        readings = system.read()
         hotTicks = 0
-        transition(to: hours.map { .until(Date().addingTimeInterval(Double($0) * 3600)) } ?? .indefinite)
+        transition(to: hours.map { .until(system.now().addingTimeInterval(Double($0) * 3600)) } ?? .indefinite)
     }
 
     func stop() {
-        readings = readSystem()
+        readings = system.read()
         hotTicks = 0
         transition(to: .idle)
     }
 
     /// Runs every 60 s, and when the popover opens (lid open then, so the hot count just resets).
     func tick() {
-        readings = readSystem()
-        let next = sessionOnTick(session, flagOn: readings.flagOn, now: Date())
+        readings = system.read()
+        let next = sessionOnTick(session, flagOn: readings.flagOn, now: system.now())
         if next != session { transition(to: next) }
         guard session != .idle else { hotTicks = 0; return }
         let trip = watchdog(readings, settings, hotTicks: &hotTicks)
-        log.notice("tick \(statusLine(self.readings), privacy: .public) hotTicks=\(self.hotTicks)")
+        system.log("tick \(statusLine(readings)) hotTicks=\(hotTicks)")
         if let trip {
-            log.notice("trip: \(trip.message, privacy: .public)")
+            system.log("trip: \(trip.message)")
             stop()
             // After stop(), so it reports what actually happened. If the Mac is already
             // going to sleep, this posts on wake.
             notify(trip, sleepRestored: !readings.flagOn)
         } else if shouldSleepDisplay(readings) {
-            log.notice("lid shut with the built-in display awake: sleeping the display")
-            sleepDisplayNow()
+            system.log("lid shut with the built-in display awake: sleeping the display")
+            system.sleepDisplayNow()
         }
     }
 
     private func transition(to wanted: Session) {
         let wantOn = wanted != .idle
         if readings.flagOn != wantOn {
-            let changed = setFlag(wantOn)
+            let changed = system.setFlag(wantOn)
             sudoBroken = !changed
-            if changed { _ = awaitFlag(wantOn) { readSystem().flagOn } }
-            readings = readSystem()  // fresh lid state too: this may run long after the lid moved
-            log.notice("""
-                pmset disablesleep \(wantOn ? 1 : 0): \(changed ? "ok" : "FAILED", privacy: .public), \
-                flag now \(self.readings.flagOn ? "on" : "off", privacy: .public)
+            if changed { _ = awaitFlag(wantOn) { system.read().flagOn } }
+            readings = system.read()  // fresh lid state too: this may run long after the lid moved
+            system.log("""
+                pmset disablesleep \(wantOn ? 1 : 0): \(changed ? "ok" : "FAILED"), \
+                flag now \(readings.flagOn ? "on" : "off")
                 """)
             if !wantOn, shouldSleepNow(readings) {
-                log.notice("lid shut: asking for sleep now")
-                sleepNow()
+                system.log("lid shut: asking for sleep now")
+                system.sleepNow()
             }
         }
         // The real flag wins: if it could not be changed, the session follows it, so a flag
         // stuck on stays watched and a flag stuck off is not shown as a running session.
-        session = sessionOnTick(wanted, flagOn: readings.flagOn, now: Date())
-        log.notice("session: \(String(describing: self.session), privacy: .public)")
+        session = sessionOnTick(wanted, flagOn: readings.flagOn, now: system.now())
+        system.log("session: \(String(describing: session))")
         save(session)
         // Keep App Nap from stalling the tick while a session is running.
         if session != .idle, activity == nil {
@@ -443,12 +623,7 @@ func runSelfTest() -> Never {
 
     private func notify(_ trip: Trip, sleepRestored: Bool) {
         let text = notificationText(trip, sleepRestored: sleepRestored)
-        let content = UNMutableNotificationContent()
-        content.title = text.title
-        content.body = text.body
-        // Fixed identifier: a trip that keeps failing replaces its notification instead of stacking.
-        UNUserNotificationCenter.current().add(
-            UNNotificationRequest(identifier: "trip", content: content, trigger: nil))
+        system.notify(text.title, text.body)
     }
 }
 
@@ -643,7 +818,7 @@ func relaunchUnderLaunchdIfInstalled() {
 }
 
 @main enum Main {
-    static func main() {
+    @MainActor static func main() {
         if CommandLine.arguments.contains("--self-test") { runSelfTest() }
         if CommandLine.arguments.contains("--status") { print(statusLine(readSystem())); exit(0) }
         relaunchUnderLaunchdIfInstalled()
