@@ -1,6 +1,8 @@
 # Adderall
 
-A pill in your menu bar that keeps your Mac awake, even with the lid shut.
+Better Amphetamine
+
+![Asimov from Cowboy Bebop, high on Bloody Eye](bloody_eye.png)
 
 ## Install
 
