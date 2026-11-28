@@ -1,27 +1,63 @@
 # Adderall
 
-A menu bar pill that keeps your Mac awake, lid shut included, for 1–24 hours or
-indefinitely. It wraps `sudo pmset -a disablesleep 1` in a timer. If you forget
-it's on and the Mac heats up in a bag or the battery runs low, it turns sleep
-back on by itself and leaves a notification.
-
-Requires macOS 13 or later.
+A pill in your menu bar that keeps your Mac awake, even with the lid shut.
 
 ## Install
 
+Paste this into Terminal:
+
 ```bash
-git clone https://github.com/OWNER/adderall && ./adderall/install.sh
+git clone https://github.com/zachjgal/adderall && ./adderall/install.sh
 ```
 
-This builds the app from source (a few seconds; `git` on macOS already brings
-the compiler), puts it in `~/Applications`, and starts it at login. It asks for
-your password once.
+Type your password when it asks. A pill appears in your menu bar. That's it.
 
-Run the same script again to upgrade.
+Needs macOS 13 or later. If macOS offers to install developer tools, accept,
+then paste the line again.
+
+## Use
+
+Click the pill, drag the slider to how long you want (1–24 hours, or
+indefinitely), and press **Stay awake**. The pill turns blue while your Mac is
+being kept awake. Press **Allow sleep** to stop early.
+
+Up to 8 hours is **Standard**. Longer is **XR**.
+
+## It looks after your Mac
+
+Keeping a closed laptop awake is how laptops cook in backpacks. While it is
+keeping your Mac awake, Adderall checks once a minute and turns sleep back on
+by itself if:
+
+| | Trips when | Default |
+|---|---|---|
+| **It's overheating** | Lid shut, no external display, and the battery stays at or above the temperature for the whole time (or macOS reports serious thermal pressure) | 40 °C for 3 minutes |
+| **The battery is low** | On battery power at or below the charge level | 10% |
+
+You get a notification saying why, and with the lid shut the Mac goes to sleep
+straight away. Change the numbers under **Safety** in the popover.
+
+Also:
+
+- With the lid shut and nothing plugged in, the built-in display is switched off
+  within a minute (macOS would otherwise leave it lit under the lid). If an
+  external display is connected, mirrored or extended, displays are left alone.
+- Sleep comes back when the timer ends, when you press **Allow sleep**, or when
+  you quit. After quitting, open Adderall from `~/Applications` to bring it back.
+- If the app crashes it restarts and carries on with the same session.
+- If sleep was already disabled when Adderall starts, it treats that as an
+  indefinite session so the cutoffs still apply.
+
+The 40 °C default is an estimate. To see what your Mac actually reads:
+
+```bash
+~/Applications/Adderall.app/Contents/MacOS/Adderall --status
+```
 
 ## What the password is for
 
-`pmset disablesleep` needs root. The installer adds one file,
+Adderall is a timer and a safety net around one command,
+`sudo pmset -a disablesleep 1`, which needs root. The installer adds one file,
 `/etc/sudoers.d/adderall`, that lets your user run exactly these two commands
 without a password:
 
@@ -33,40 +69,8 @@ without a password:
 That means any program running as you can also turn sleep on or off. Nothing
 else is allowed.
 
-## Using it
-
-Click the pill, pick a length, press **Stay awake**. The pill turns blue while
-sleep is disabled.
-
-- Up to 8 hours is **Standard**. Longer, or indefinite, is **XR**.
-- Sleep comes back when the timer ends, when you press **Allow sleep**, or when
-  you quit.
-- With the lid shut and nothing plugged in, the built-in display is switched off
-  within a minute (macOS would otherwise leave it lit under the lid). If an
-  external display is connected, mirrored or extended, displays are left alone.
-- After quitting, open Adderall from `~/Applications` to bring it back.
-- If the app crashes it restarts and carries on with the same session.
-- If sleep was already disabled when Adderall starts, it treats that as an
-  indefinite session so the safety cutoffs apply.
-
-## Safety cutoffs
-
-Checked once a minute while sleep is disabled. Change them under **Safety** in
-the popover.
-
-| Cutoff | Trips when | Default |
-|---|---|---|
-| Overheat | Lid shut, no external display, and the battery is at or above the temperature (or macOS reports serious thermal pressure) for the whole "hot for" time | 40 °C for 3 minutes |
-| Low battery | On battery power at or below the charge level | 10% |
-
-When one trips, sleep is re-enabled and a notification says why. With the lid
-shut the Mac goes to sleep straight away.
-
-The 40 °C default is an estimate. To see what your Mac actually reads:
-
-```bash
-~/Applications/Adderall.app/Contents/MacOS/Adderall --status
-```
+The installer builds the app from source (a few seconds), puts it in
+`~/Applications`, and starts it at login. Run it again to upgrade.
 
 ## Checking what it did
 
@@ -83,5 +87,5 @@ while a session runs, and every cutoff:
 ./adderall/uninstall.sh
 ```
 
-Re-enables sleep and removes the app, the login item, the sudoers file and the
-saved settings.
+Turns sleep back on and removes the app, the login item, the sudoers file and
+the saved settings.
