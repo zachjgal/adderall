@@ -174,6 +174,15 @@ monitor is someone working, not a laptop in a bag.
 
 On a Mac with no battery, both rules are inert.
 
+### Built-in display under a shut lid
+
+With sleep disabled, macOS leaves the built-in panel lit under a shut lid
+(observed: `disp=awake` one minute after closing). On each tick, if a session is
+running, the lid is shut, no external display is online and the built-in display
+is awake, the app runs `pmset displaysleepnow` (no root needed). That command
+sleeps every display, so it is never used while an external display is online,
+mirrored or extended; macOS turns the built-in panel off itself in that case.
+
 ### Settings
 
 In the popover, saved in `UserDefaults`: overheat on/off and °C, hot-for
